@@ -80,11 +80,40 @@ class H(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         except Exception:
             return self.send_json(400, {"error": {"message": "bad json"}})
-        payload.pop("stream", None)
         up, model = route(str(payload.get("model", "")))
         payload["model"] = model
+        if payload.get("stream"):
+            return self.stream(up, payload)
         code, d = call(up, "/chat/completions", payload)
         return self.send_json(code, d)
+    def stream(self, up, payload):
+        base, key = UPSTREAMS[up]
+        if not key:
+            return self.send_json(503, {"error": {"message": f"{up} key not configured"}})
+        req = urllib.request.Request(
+            base + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                     "User-Agent": "Mozilla/5.0"}, method="POST")
+        try:
+            r = urllib.request.urlopen(req, timeout=300)
+        except urllib.error.HTTPError as e:
+            return self.send_json(e.code, {"error": {"message": e.read().decode()[:300]}})
+        except Exception as e:
+            return self.send_json(502, {"error": {"message": str(e)[:200]}})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            while True:
+                chunk = r.read(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
