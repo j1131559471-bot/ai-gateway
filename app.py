@@ -557,7 +557,6 @@ def render_page(snap: dict, analysis: list[str]) -> str:
     brand_rows = [[b["name"], fmt(b["gold"], 0), fmt(b["pt"], 0), fmt(b["bar"], 0)]
                   for b in snap["brands"]]
     bank_rows = [[b["name"], fmt(b["price"]), signed(b["premium"])] for b in snap["banks"]]
-    recycle_rows = [[r["name"], fmt(r["price"])] for r in snap["recycle"]]
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -640,10 +639,6 @@ a{{color:#8a6d1f}}
 <section class="card"><h2>银行金条（测算参考 · 元/克）</h2>
 <div id="banks-wrap">{table(["金条", "参考价", "较上海金溢价"], bank_rows)}</div>
 <p class="muted small">为联动测算参考，实际以银行挂牌价为准</p></section>
-
-<section class="card"><h2>黄金回收（测算参考 · 元/克）</h2>
-<div id="recycle-wrap">{table(["品类", "回收价"], recycle_rows)}</div>
-<p class="muted small">回收价为联动测算参考，实际以回收商报价为准</p></section>
 
 <footer>数据来源：<span id="foot-source">{html.escape(str(snap.get('source') or ''))}</span>
 （<a href="https://goldauprice.com/">goldauprice.com</a>）· 美元兑人民币 <span id="foot-usdcny">{fmt(snap.get('usdcny'), 4)}</span><br>
@@ -728,8 +723,6 @@ a{{color:#8a6d1f}}
       (d.brands||[]).map(function(b){{return [esc(b.name),fmt(b.gold,0),fmt(b.pt,0),fmt(b.bar,0)];}})));
     setHtml('banks-wrap',table(['金条','参考价','较上海金溢价'],
       (d.banks||[]).map(function(b){{return [esc(b.name),fmt(b.price),signed(b.premium)];}})));
-    setHtml('recycle-wrap',table(['品类','回收价'],
-      (d.recycle||[]).map(function(r){{return [esc(r.name),fmt(r.price)];}})));
     setText('foot-source',d.source||'');
     setText('foot-usdcny',fmt(d.usdcny,4));
     setText('foot-fetched',d.fetched_at||'');
