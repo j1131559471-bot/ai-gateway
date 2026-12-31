@@ -575,6 +575,7 @@ box-shadow:0 2px 10px rgba(138,109,31,.08)}}
 .card h2{{margin:0 0 8px;font-size:17px;color:#8a6d1f}}
 .grid{{display:grid;grid-template-columns:1fr;gap:14px}}
 @media(min-width:720px){{.grid{{grid-template-columns:1fr 1fr 1fr}}}}
+@media(min-width:720px){{.grid-1{{grid-template-columns:1fr}}.grid-2{{grid-template-columns:1fr 1fr}}}}
 .hero-head{{display:flex;justify-content:space-between;align-items:center}}
 .badge{{background:#f3e5bd;color:#8a6d1f;border-radius:6px;padding:2px 8px;font-size:12px}}
 .big{{font-size:38px;font-weight:800;margin:6px 0}}
@@ -604,21 +605,9 @@ a{{color:#8a6d1f}}
 <p>{now:%Y年%m月%d日} 星期{'一二三四五六日'[now.weekday()]} · 上海金 / 伦敦金 / 纽约期金</p>
 <p id="auto-status" style="font-size:12px;opacity:.85">每 10 分钟自动更新</p></header>
 
-<div class="grid" id="quote-grid">
+<div class="grid grid-1" id="quote-grid-au">
 {quote_card("黄金9999 今日价格", "上海黄金交易所 · 元/克", snap.get("au9999"), "Au 99.99")}
-{quote_card("伦敦金（现货黄金）", "伦敦金银市场 · 美元/盎司", snap.get("xau"), "XAU", snap.get("xau_cny"))}
-{quote_card("纽约期金（COMEX）", "纽约商品交易所 · 美元/盎司", snap.get("gc"), "GC", snap.get("gc_cny"))}
 </div>
-
-<section class="card analysis"><h2>AI 每日行情分析</h2>
-<p class="sub">由 DeepSeek 依据今日行情数据整理</p>
-{analysis_html}
-<p class="sub" id="month-pos-text" style="margin-top:12px">当前处于月内区间 {pos}% 位置
-（月内最低 {fmt(month.get('low'))} · 月内最高 {fmt(month.get('high'))}）</p>
-<div class="posbar"><i id="posbar-fill" style="width:{pos}%"></i></div>
-<div class="poslabels"><span id="pos-low">{fmt(month.get('low'))}</span><span>月内价格区间定位</span><span id="pos-high">{fmt(month.get('high'))}</span></div>
-<div id="spark-wrap">{sparkline(snap["last7"])}</div>
-</section>
 
 <section class="card"><h2>今日核心数据 · 黄金（元/克）</h2>
 <div id="core-wrap">{table(["项目", "数值", "项目", "数值"], core_rows)}</div>
@@ -632,6 +621,21 @@ a{{color:#8a6d1f}}
 <section class="card"><h2>品牌金价（测算参考 · 元/克）</h2>
 <div id="brands-wrap">{table(["品牌", "足金饰品", "铂金饰品", "金条"], brand_rows)}</div>
 <p class="muted small">基于 {html.escape(str(snap.get('cal_date') or ''))} 品牌挂牌价溢价关系随上海金联动测算，以门店公示为准</p></section>
+
+<div class="grid grid-2" id="quote-grid-intl">
+{quote_card("伦敦金（现货黄金）", "伦敦金银市场 · 美元/盎司", snap.get("xau"), "XAU", snap.get("xau_cny"))}
+{quote_card("纽约期金（COMEX）", "纽约商品交易所 · 美元/盎司", snap.get("gc"), "GC", snap.get("gc_cny"))}
+</div>
+
+<section class="card analysis"><h2>AI 每日行情分析</h2>
+<p class="sub">由 DeepSeek 依据今日行情数据整理</p>
+{analysis_html}
+<p class="sub" id="month-pos-text" style="margin-top:12px">当前处于月内区间 {pos}% 位置
+（月内最低 {fmt(month.get('low'))} · 月内最高 {fmt(month.get('high'))}）</p>
+<div class="posbar"><i id="posbar-fill" style="width:{pos}%"></i></div>
+<div class="poslabels"><span id="pos-low">{fmt(month.get('low'))}</span><span>月内价格区间定位</span><span id="pos-high">{fmt(month.get('high'))}</span></div>
+<div id="spark-wrap">{sparkline(snap["last7"])}</div>
+</section>
 
 <section class="card"><h2>银行金条（测算参考 · 元/克）</h2>
 <div id="banks-wrap">{table(["金条", "参考价", "较上海金溢价"], bank_rows)}</div>
@@ -696,8 +700,9 @@ a{{color:#8a6d1f}}
   function setText(id,text){{var el=document.getElementById(id);if(el)el.textContent=text;}}
   function apply(d){{
     var q=d.quotes||{{}},au=q.au9999||{{}},gc=q.gc||{{}};
-    setHtml('quote-grid',
-      card('黄金9999 今日价格','上海黄金交易所 · 元/克',q.au9999,'Au 99.99')+
+    setHtml('quote-grid-au',
+      card('黄金9999 今日价格','上海黄金交易所 · 元/克',q.au9999,'Au 99.99'));
+    setHtml('quote-grid-intl',
       card('伦敦金（现货黄金）','伦敦金银市场 · 美元/盎司',q.xau,'XAU',d.xau_cny)+
       card('纽约期金（COMEX）','纽约商品交易所 · 美元/盎司',q.gc,'GC',d.gc_cny));
     setHtml('core-wrap',table(['项目','数值','项目','数值'],[
