@@ -45,6 +45,38 @@ wx.request({
 });
 ```
 
-⚠️ 备案提醒：小程序正式版 request 合法域名需 ICP 备案域名，cloady.io 子域名大概率
-过不了备案校验；开发阶段在开发者工具勾「不校验合法域名」调试，正式上线需自有
-备案域名做转发/绑定。
+⚠️ 备案提醒：小程序正式版 request 合法域名需 ICP 备案域名。接口域名
+`ai-gateway-lm607gfa-brave-otter-8.cloady.io` 和简报站域名
+`ai-daily-brief.go.altare.global` 都是境外域名、无 ICP 备案，正式版都过不了。
+
+两条接入路线：
+1. **开发调试直连（免费）**：微信开发者工具勾「不校验合法域名、web-view（业务域名）、
+   TLS 版本以及 HTTPS 证书」，用上面的 `wx.request` 示例直连调试；正式发布版不能靠这个。
+2. **正式版云函数转发**：小程序 `wx.cloud.callFunction` 调微信云开发云函数，
+   云函数服务端请求黄金接口（不受合法域名限制）再返回 JSON。云函数示例：
+
+```js
+// 云函数 goldApi/index.js（Node.js）
+const https = require('https');
+const BASE = 'https://ai-gateway-lm607gfa-brave-otter-8.cloady.io/gold/api/';
+const ALLOWED = new Set(['price', 'history', 'brands', 'analysis', 'gold']);
+exports.main = async (event) => {
+  const name = ALLOWED.has(event.name) ? event.name : 'price';
+  return new Promise((resolve, reject) => {
+    https.get(BASE + name, (res) => {
+      let body = '';
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => {
+        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+      });
+    }).on('error', reject);
+  });
+};
+// 小程序端：wx.cloud.callFunction({name:'goldApi', data:{name:'price'}})
+//   .then(res => console.log(res.result.data.quotes.au9999.price));
+```
+
+云开发费用（如实标注，以微信官方当前页面为准）：有免费体验期；正式发布后免费环境
+到期时间为上线后第 15 天，长期使用需转付费环境，基础套餐约 19.9 元/月
+（连续包月活动价）。是否走云函数路线/付费由 King 后续决定；
+也可改用自有 ICP 备案域名转发/绑定后直连。

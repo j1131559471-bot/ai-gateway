@@ -1126,6 +1126,34 @@ wx.request({
   fail(err) { console.error('金价接口失败', err); }
 });
 """
+    cloud_example = """
+// 云函数 goldApi/index.js（Node.js，服务端转发，不受合法域名限制）
+const https = require('https');
+const BASE = 'https://ai-gateway-lm607gfa-brave-otter-8.cloady.io/gold/api/';
+const ALLOWED = new Set(['price', 'history', 'brands', 'analysis', 'gold']);
+
+exports.main = async (event) => {
+  const name = ALLOWED.has(event.name) ? event.name : 'price';
+  return new Promise((resolve, reject) => {
+    https.get(BASE + name, (res) => {
+      let body = '';
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => {
+        try { resolve(JSON.parse(body)); }
+        catch (e) { reject(e); }
+      });
+    }).on('error', reject);
+  });
+};
+
+// 小程序端调用
+wx.cloud.callFunction({
+  name: 'goldApi',
+  data: { name: 'price' }
+}).then(res => {
+  console.log('黄金9999', res.result.data.quotes.au9999.price);
+}).catch(err => console.error('云函数调用失败', err));
+"""
     price_example = """
 {
   "code": 0,
@@ -1251,10 +1279,24 @@ a{{color:#8a6d1f}}
 <section class="card"><h2>微信小程序接入</h2>
 {code_block(wx_example)}
 <div class="warn"><b>备案提醒：</b>微信小程序正式版的 request 合法域名必须是
-<b>ICP 备案域名</b>，且要在小程序后台配置。当前接口域名是 cloady.io 的子域名，
-大概率过不了备案校验，正式版会请求失败。开发阶段可以在微信开发者工具里勾选
-「不校验合法域名、web-view（业务域名）、TLS 版本以及 HTTPS 证书」先调试；
-正式上线需要准备自有备案域名，做转发代理或绑定到本服务后再填入合法域名。</div>
+<b>ICP 备案域名</b>，且要在小程序后台配置。当前接口域名
+<code>ai-gateway-lm607gfa-brave-otter-8.cloady.io</code> 和简报站域名
+<code>ai-daily-brief.go.altare.global</code> 都是境外域名、无 ICP 备案，
+小程序正式版 request 合法域名都过不了，直接 wx.request 会请求失败。</div>
+<h3>路线一：开发调试直连（免费）</h3>
+<p>开发阶段在微信开发者工具里勾选「不校验合法域名、web-view（业务域名）、
+TLS 版本以及 HTTPS 证书」，即可用上面的 wx.request 示例直连接口调试；
+真机预览/体验版也需在对应设置里放行。正式发布版不能靠这个办法。</p>
+<h3>路线二：正式版用微信云开发云函数转发</h3>
+<p>小程序端用 <code>wx.cloud.callFunction</code> 调云函数，云函数在服务端请求
+黄金接口再把 JSON 返回小程序。云函数服务端请求不受小程序 request
+合法域名限制，因此不需要备案域名。示例（云函数名 goldApi，只允许转发
+price/history/brands/analysis/gold 五个端点，避免变成开放代理）：</p>
+{code_block(cloud_example)}
+<p><b>云开发费用（如实标注，以微信官方当前页面为准）：</b>云开发有免费体验期；
+正式发布后免费环境到期时间为上线后第 15 天，长期使用需转付费环境，
+基础套餐约 19.9 元/月（连续包月活动价，刊例价更高）。是否走这条路线、
+是否付费，由 King 后续决定；也可以改用自有 ICP 备案域名做转发/绑定后直连。</p>
 <p>数据来源：金价通 goldauprice.com 实时接口，备用 Yahoo Finance / 新浪财经；
 品牌/银行金条为测算参考。本接口为行情整理，不构成投资建议。</p></section>
 </div></body></html>"""
