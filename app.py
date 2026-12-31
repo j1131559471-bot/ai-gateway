@@ -675,6 +675,20 @@ def _font(size: int, bold: bool = False):
     return ImageFont.load_default()
 
 
+_card_cache = {"at": 0.0, "png": b""}
+_card_lock = threading.Lock()
+
+
+def cached_card_png(snap: dict) -> bytes:
+    """60s in-memory PNG cache: public endpoint, avoid re-render per hit."""
+    with _card_lock:
+        if _card_cache["png"] and time.time() - _card_cache["at"] < 60:
+            return _card_cache["png"]
+        png = render_card_png(snap)
+        _card_cache.update(at=time.time(), png=png)
+        return png
+
+
 def render_card_png(snap: dict) -> bytes:
     import io
     from PIL import Image, ImageDraw
@@ -877,7 +891,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(500, {"ok": False, "error": type(e).__name__})
         if path == "/gold/card.png":
             try:
-                return self.send_png(render_card_png(build_snapshot()))
+                return self.send_png(cached_card_png(build_snapshot()))
             except Exception as e:
                 return self.send_json(500, {"ok": False, "error": type(e).__name__})
         if path in ("/gold/api/gold", "/api/gold"):
