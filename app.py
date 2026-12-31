@@ -645,6 +645,174 @@ a{{color:#8a6d1f}}
 
 
 # ---------------------------------------------------------------------------
+# Screenshot card PNG (King 2026-12-31: Android ntfy gets an extra image
+# push with the price cards + core data + last-7-days table).
+# Rendered server-side with Pillow from the same snapshot as /gold.
+# ---------------------------------------------------------------------------
+_FONT_CANDIDATES = [
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+_FONT_BOLD_CANDIDATES = [
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def _font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    for path in (_FONT_BOLD_CANDIDATES if bold else _FONT_CANDIDATES):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def render_card_png(snap: dict) -> bytes:
+    import io
+    from PIL import Image, ImageDraw
+
+    W, M = 750, 24            # canvas width / margin
+    CW = W - 2 * M            # card width
+    BG, CARD, LINE = "#f7f3ea", "#fffdf7", "#eadfc4"
+    GOLD, GOLD_D, MUTED, INK = "#b8912f", "#8a6d1f", "#9a8a6c", "#2b2118"
+    UP, DOWN = "#c0392b", "#1e8449"
+
+    def color_of(v):
+        return UP if (v or 0) > 0 else DOWN if (v or 0) < 0 else "#777777"
+
+    img = Image.new("RGB", (W, 2200), BG)
+    d = ImageDraw.Draw(img)
+    y = M
+
+    def card(height):
+        nonlocal y
+        d.rounded_rectangle([M, y, M + CW, y + height], 18,
+                            fill=CARD, outline=LINE, width=2)
+        top = y
+        y += height + 20
+        return top
+
+    def text(x, yy, s, size=26, fill=INK, bold=False, anchor="la"):
+        d.text((x, yy), str(s), font=_font(size, bold), fill=fill, anchor=anchor)
+
+    # Header
+    now = datetime.now(TZ)
+    d.rounded_rectangle([M, y, M + CW, y + 150], 18, fill="#a8842a")
+    text(W // 2, y + 28, "每日黄金资讯", 46, "#ffffff", True, "ma")
+    text(W // 2, y + 92,
+         f"{now:%Y年%m月%d日} 星期{'一二三四五六日'[now.weekday()]} · 上海金 / 伦敦金 / 纽约期金",
+         24, "#f3e5bd", False, "ma")
+    y += 170
+
+    def quote_card(title, sub, q, badge, cny=None):
+        top = card(345 if cny else 340)
+        x = M + 28
+        text(x, top + 24, title, 32, GOLD_D, True)
+        bw = d.textlength(badge, font=_font(22)) + 28
+        d.rounded_rectangle([M + CW - 28 - bw, top + 24, M + CW - 28, top + 64],
+                            8, fill="#f3e5bd")
+        text(M + CW - 28 - bw / 2, top + 31, badge, 22, GOLD_D, False, "ma")
+        text(x, top + 72, sub, 24, MUTED)
+        if not q:
+            text(x, top + 130, "数据暂缺", 30, MUTED)
+            return
+        chg, pct = q.get("change"), q.get("changePct")
+        text(x, top + 108, fmt(q.get("price")), 72, color_of(chg), True)
+        pw = d.textlength(fmt(q.get("price")), font=_font(72, True))
+        text(x + pw + 18, top + 148,
+             f"{arrow(chg)} {signed(chg)} ({signed(pct)}%)", 28, color_of(chg), True)
+        oy = top + (196 if cny else 196)
+        if cny:
+            text(x, top + 196, f"折合人民币 {fmt(cny)} 元/克", 26, MUTED)
+            oy = top + 238
+        d.line([x, oy, M + CW - 28, oy], fill="#f0e6cc", width=2)
+        cols = [("开盘", fmt(q.get("open")), INK),
+                ("最高", fmt(q.get("high")), UP),
+                ("最低", fmt(q.get("low")), DOWN),
+                ("昨收", fmt(q.get("prevClose")), INK)]
+        colw = (CW - 56) / 4
+        for i, (label, val, col) in enumerate(cols):
+            cx = x + colw * i + colw / 2
+            text(cx, oy + 14, label, 22, MUTED, False, "ma")
+            text(cx, oy + 46, val, 28, col, True, "ma")
+        if not cny:
+            text(x, oy + 92, f"更新时间：{q.get('updatedAt') or ''}", 22, MUTED)
+
+    quote_card("黄金9999 今日价格", "上海黄金交易所 · 元/克",
+               snap.get("au9999"), "Au 99.99")
+    quote_card("伦敦金（现货黄金）", "伦敦金银市场 · 美元/盎司",
+               snap.get("xau"), "XAU", snap.get("xau_cny"))
+
+    # Core data
+    au = snap.get("au9999") or {}
+    gc = snap.get("gc") or {}
+    top = card(375)
+    x = M + 28
+    text(x, top + 24, "今日核心数据 · 黄金（元/克）", 32, GOLD_D, True)
+    rows = [
+        ("开盘", fmt(au.get("open")), INK, "最高", fmt(au.get("high")), UP),
+        ("最低", fmt(au.get("low")), DOWN, "比昨天",
+         signed(snap.get("vs_yesterday")), color_of(snap.get("vs_yesterday"))),
+        ("比上周", signed(snap.get("vs_week")), color_of(snap.get("vs_week")),
+         "比上月", signed(snap.get("vs_month")), color_of(snap.get("vs_month"))),
+    ]
+    ty = top + 84
+    d.rounded_rectangle([x, ty, M + CW - 28, ty + 48], 6, fill="#f7ecd2")
+    for i, h in enumerate(["项目", "数值", "项目", "数值"]):
+        hx = x + (CW - 56) * (i / 4) + (18 if i % 2 == 0 else (CW - 56) / 4 - 18)
+        text(hx, ty + 9, h, 24, GOLD_D, True, "la" if i % 2 == 0 else "ra")
+    ty += 48
+    for r in rows:
+        ty += 14
+        text(x + 18, ty, r[0], 26)
+        text(x + (CW - 56) / 2 - 18, ty, r[1], 26, r[2], False, "ra")
+        text(x + (CW - 56) / 2 + 18, ty, r[3], 26)
+        text(M + CW - 46, ty, r[4], 26, r[5], False, "ra")
+        ty += 44
+        d.line([x, ty, M + CW - 28, ty], fill="#f0e6cc", width=2)
+    text(x, ty + 16,
+         f"美黄金 COMEX 开盘 {fmt(gc.get('open'))} · 最高 {fmt(gc.get('high'))} · "
+         f"最低 {fmt(gc.get('low'))}", 22, MUTED)
+
+    # Last 7 days
+    last7 = snap.get("last7") or []
+    top = card(120 + 56 * (len(last7) + 1) + 50)
+    text(x, top + 24, "近 7 日黄金走势（元/克）", 32, GOLD_D, True)
+    ty = top + 84
+    d.rounded_rectangle([x, ty, M + CW - 28, ty + 48], 6, fill="#f7ecd2")
+    text(x + 18, ty + 9, "日期", 24, GOLD_D, True)
+    text(x + (CW - 56) * 0.62, ty + 9, "收盘", 24, GOLD_D, True, "ra")
+    text(M + CW - 46, ty + 9, "涨跌", 24, GOLD_D, True, "ra")
+    ty += 48
+    for p in last7:
+        ty += 14
+        text(x + 18, ty, p["date"], 26)
+        text(x + (CW - 56) * 0.62, ty, fmt(p["close"]), 26, INK, False, "ra")
+        text(M + CW - 46, ty, f"{arrow(p['change'])} {signed(p['change'])}",
+             26, color_of(p["change"]), False, "ra")
+        ty += 42
+        d.line([x, ty, M + CW - 28, ty], fill="#f0e6cc", width=2)
+    text(x, ty + 14, f"近 {len(last7)} 个交易日收盘价，今日为实时价", 22, MUTED)
+
+    text(W // 2, y + 2,
+         f"数据来源 {snap.get('source') or ''} · 数据时间 {snap.get('fetched_at') or ''}",
+         21, MUTED, False, "ma")
+    y += 48
+    img = img.crop((0, 0, W, y))
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
 # Server (page + JSON only; daily Bark push is sent by the Altare briefing
 # app, which fetches /api/gold — plan B chosen by King 2026-12-31)
 # ---------------------------------------------------------------------------
@@ -690,6 +858,13 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+    def send_png(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
     def authed(self):
         return TOKEN and self.headers.get("Authorization", "") == f"Bearer {TOKEN}"
     def do_GET(self):
@@ -698,6 +873,11 @@ class H(BaseHTTPRequestHandler):
             try:
                 snap = build_snapshot()
                 return self.send_html(render_page(snap, ai_analysis(snap)))
+            except Exception as e:
+                return self.send_json(500, {"ok": False, "error": type(e).__name__})
+        if path == "/gold/card.png":
+            try:
+                return self.send_png(render_card_png(build_snapshot()))
             except Exception as e:
                 return self.send_json(500, {"ok": False, "error": type(e).__name__})
         if path in ("/gold/api/gold", "/api/gold"):
