@@ -214,6 +214,8 @@ def _load_quotes() -> dict | None:
 
 
 def fetch_quotes() -> dict | None:
+    # 60s cache (< the page's 10-minute auto-refresh), so every frontend
+    # pull gets fresh prices while the source is shielded from hammering.
     return _cached("quotes", 60, _load_quotes, max_stale=1800)
 
 
@@ -599,9 +601,10 @@ footer{{color:#9a8a6c;font-size:12px;line-height:1.7;text-align:center}}
 a{{color:#8a6d1f}}
 </style></head><body><div class="wrap">
 <header class="top"><h1>每日黄金资讯</h1>
-<p>{now:%Y年%m月%d日} 星期{'一二三四五六日'[now.weekday()]} · 上海金 / 伦敦金 / 纽约期金</p></header>
+<p>{now:%Y年%m月%d日} 星期{'一二三四五六日'[now.weekday()]} · 上海金 / 伦敦金 / 纽约期金</p>
+<p id="auto-status" style="font-size:12px;opacity:.85">每 10 分钟自动更新</p></header>
 
-<div class="grid">
+<div class="grid" id="quote-grid">
 {quote_card("黄金9999 今日价格", "上海黄金交易所 · 元/克", snap.get("au9999"), "Au 99.99")}
 {quote_card("伦敦金（现货黄金）", "伦敦金银市场 · 美元/盎司", snap.get("xau"), "XAU", snap.get("xau_cny"))}
 {quote_card("纽约期金（COMEX）", "纽约商品交易所 · 美元/盎司", snap.get("gc"), "GC", snap.get("gc_cny"))}
@@ -610,38 +613,155 @@ a{{color:#8a6d1f}}
 <section class="card analysis"><h2>AI 每日行情分析</h2>
 <p class="sub">由 DeepSeek 依据今日行情数据整理</p>
 {analysis_html}
-<p class="sub" style="margin-top:12px">当前处于月内区间 {pos}% 位置
+<p class="sub" id="month-pos-text" style="margin-top:12px">当前处于月内区间 {pos}% 位置
 （月内最低 {fmt(month.get('low'))} · 月内最高 {fmt(month.get('high'))}）</p>
-<div class="posbar"><i style="width:{pos}%"></i></div>
-<div class="poslabels"><span>{fmt(month.get('low'))}</span><span>月内价格区间定位</span><span>{fmt(month.get('high'))}</span></div>
-{sparkline(snap["last7"])}
+<div class="posbar"><i id="posbar-fill" style="width:{pos}%"></i></div>
+<div class="poslabels"><span id="pos-low">{fmt(month.get('low'))}</span><span>月内价格区间定位</span><span id="pos-high">{fmt(month.get('high'))}</span></div>
+<div id="spark-wrap">{sparkline(snap["last7"])}</div>
 </section>
 
 <section class="card"><h2>今日核心数据 · 黄金（元/克）</h2>
-{table(["项目", "数值", "项目", "数值"], core_rows)}
-<p class="sub">美黄金 COMEX（美元/盎司）：开盘 {fmt(gc.get('open'))} · 最高 {fmt(gc.get('high'))} · 最低 {fmt(gc.get('low'))}</p>
+<div id="core-wrap">{table(["项目", "数值", "项目", "数值"], core_rows)}</div>
+<p class="sub" id="gc-core-line">美黄金 COMEX（美元/盎司）：开盘 {fmt(gc.get('open'))} · 最高 {fmt(gc.get('high'))} · 最低 {fmt(gc.get('low'))}</p>
 </section>
 
 <section class="card"><h2>近 7 日黄金走势（元/克）</h2>
-{table(["日期", "收盘", "涨跌"], last7_rows)}
-<p class="muted small">近 {len(snap['last7'])} 个交易日收盘价，今日为实时价</p></section>
+<div id="last7-wrap">{table(["日期", "收盘", "涨跌"], last7_rows)}</div>
+<p class="muted small" id="last7-note">近 {len(snap['last7'])} 个交易日收盘价，今日为实时价</p></section>
 
 <section class="card"><h2>品牌金价（测算参考 · 元/克）</h2>
-{table(["品牌", "足金饰品", "铂金饰品", "金条"], brand_rows)}
+<div id="brands-wrap">{table(["品牌", "足金饰品", "铂金饰品", "金条"], brand_rows)}</div>
 <p class="muted small">基于 {html.escape(str(snap.get('cal_date') or ''))} 品牌挂牌价溢价关系随上海金联动测算，以门店公示为准</p></section>
 
 <section class="card"><h2>银行金条（测算参考 · 元/克）</h2>
-{table(["金条", "参考价", "较上海金溢价"], bank_rows)}
+<div id="banks-wrap">{table(["金条", "参考价", "较上海金溢价"], bank_rows)}</div>
 <p class="muted small">为联动测算参考，实际以银行挂牌价为准</p></section>
 
 <section class="card"><h2>黄金回收（测算参考 · 元/克）</h2>
-{table(["品类", "回收价"], recycle_rows)}
+<div id="recycle-wrap">{table(["品类", "回收价"], recycle_rows)}</div>
 <p class="muted small">回收价为联动测算参考，实际以回收商报价为准</p></section>
 
-<footer>数据来源：{html.escape(str(snap.get('source') or ''))}
-（<a href="https://goldauprice.com/">goldauprice.com</a>）· 美元兑人民币 {fmt(snap.get('usdcny'), 4)}<br>
-数据时间 {html.escape(str(snap.get('fetched_at') or ''))} · 本页为行情整理，不构成投资建议</footer>
-</div></body></html>"""
+<footer>数据来源：<span id="foot-source">{html.escape(str(snap.get('source') or ''))}</span>
+（<a href="https://goldauprice.com/">goldauprice.com</a>）· 美元兑人民币 <span id="foot-usdcny">{fmt(snap.get('usdcny'), 4)}</span><br>
+数据时间 <span id="foot-fetched">{html.escape(str(snap.get('fetched_at') or ''))}</span> · 本页为行情整理，不构成投资建议</footer>
+</div>
+<script>
+(function(){{
+  var INTERVAL = 600000; // 10 minutes (King 2026-12-31)
+  var timer = null;
+  var statusEl = document.getElementById('auto-status');
+  function esc(v){{return String(v==null?'':v).replace(/[&<>"']/g,function(c){{
+    return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c];}});}}
+  function fmt(v,d){{if(v==null||isNaN(v))return '--';
+    return Number(v).toLocaleString('en-US',{{minimumFractionDigits:d==null?2:d,maximumFractionDigits:d==null?2:d}});}}
+  function signed(v){{if(v==null||isNaN(v))return '--';return (v>=0?'+':'')+fmt(v);}}
+  function cls(v){{return !v?'flat':(v>0?'up':'down');}}
+  function arrow(v){{return !v?'—':(v>0?'▲':'▼');}}
+  function hhmm(d){{return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}}
+  function card(title,sub,q,unit,cny){{
+    if(!q)return '<section class="card"><h2>'+esc(title)+'</h2><p class="muted">数据暂缺</p></section>';
+    var cnyLine = cny ? '<p class="sub">折合人民币 <b>'+fmt(cny)+'</b> 元/克</p>' : '';
+    return '<section class="card hero"><div class="hero-head"><h2>'+esc(title)+
+      '</h2><span class="badge">'+esc(unit)+'</span></div><p class="sub">'+esc(sub)+'</p>'+
+      '<p class="big '+cls(q.change)+'">'+fmt(q.price)+' <span class="chg">'+arrow(q.change)+' '+
+      signed(q.change)+' ('+signed(q.changePct)+'%)</span></p>'+cnyLine+
+      '<div class="ohlc"><div><span>开盘</span><b>'+fmt(q.open)+'</b></div>'+
+      '<div><span>最高</span><b class="up">'+fmt(q.high)+'</b></div>'+
+      '<div><span>最低</span><b class="down">'+fmt(q.low)+'</b></div>'+
+      '<div><span>昨收</span><b>'+fmt(q.prevClose)+'</b></div></div>'+
+      '<p class="muted small">更新时间：'+esc(q.updatedAt||'')+'</p></section>';
+  }}
+  function table(headers,rows){{
+    var h=headers.map(function(x){{return '<th>'+esc(x)+'</th>';}}).join('');
+    var b=rows.map(function(r){{return '<tr>'+r.map(function(c){{return '<td>'+c+'</td>';}}).join('')+'</tr>';}}).join('');
+    return '<div class="table-wrap"><table><thead><tr>'+h+'</tr></thead><tbody>'+b+'</tbody></table></div>';
+  }}
+  function spark(points){{
+    if(!points||points.length<2)return '<p class="muted">暂无走势数据</p>';
+    var closes=points.map(function(p){{return p.close;}});
+    var lo=Math.min.apply(null,closes),hi=Math.max.apply(null,closes),span=(hi-lo)||1;
+    var W=640,H=150,pad=14;
+    var xs=closes.map(function(_,i){{return pad+i*(W-2*pad)/(closes.length-1);}});
+    var ys=closes.map(function(c){{return H-pad-(c-lo)/span*(H-2*pad);}});
+    var line=xs.map(function(x,i){{return x.toFixed(1)+','+ys[i].toFixed(1);}}).join(' ');
+    var color=closes[closes.length-1]>=closes[0]?'#c0392b':'#1e8449';
+    var dots=xs.map(function(x,i){{return '<circle cx="'+x.toFixed(1)+'" cy="'+ys[i].toFixed(1)+'" r="3.5" class="dot"/>';}}).join('');
+    return '<svg viewBox="0 0 '+W+' '+H+'" class="spark" role="img" aria-label="近7日走势">'+
+      '<polygon points="'+pad+','+(H-pad)+' '+line+' '+(W-pad)+','+(H-pad)+'" fill="'+color+'" opacity="0.10"/>'+
+      '<polyline points="'+line+'" fill="none" stroke="'+color+'" stroke-width="2.5"/>'+dots+'</svg>'+
+      '<div class="spark-labels"><span>'+esc(points[0].date.slice(5))+'</span><span>近 '+points.length+
+      ' 个交易日</span><span>'+esc(points[points.length-1].date.slice(5))+'</span></div>';
+  }}
+  function setHtml(id,html){{var el=document.getElementById(id);if(el)el.innerHTML=html;}}
+  function setText(id,text){{var el=document.getElementById(id);if(el)el.textContent=text;}}
+  function apply(d){{
+    var q=d.quotes||{{}},au=q.au9999||{{}},gc=q.gc||{{}};
+    setHtml('quote-grid',
+      card('黄金9999 今日价格','上海黄金交易所 · 元/克',q.au9999,'Au 99.99')+
+      card('伦敦金（现货黄金）','伦敦金银市场 · 美元/盎司',q.xau,'XAU',d.xau_cny)+
+      card('纽约期金（COMEX）','纽约商品交易所 · 美元/盎司',q.gc,'GC',d.gc_cny));
+    setHtml('core-wrap',table(['项目','数值','项目','数值'],[
+      ['开盘',fmt(au.open),'最高','<span class="up">'+fmt(au.high)+'</span>'],
+      ['最低','<span class="down">'+fmt(au.low)+'</span>','比昨天',
+       '<span class="'+cls(d.vs_yesterday)+'">'+signed(d.vs_yesterday)+'</span>'],
+      ['比上周','<span class="'+cls(d.vs_week)+'">'+signed(d.vs_week)+'</span>','比上月',
+       '<span class="'+cls(d.vs_month)+'">'+signed(d.vs_month)+'</span>']]));
+    setText('gc-core-line','美黄金 COMEX（美元/盎司）：开盘 '+fmt(gc.open)+' · 最高 '+
+      fmt(gc.high)+' · 最低 '+fmt(gc.low));
+    var last7=d.last7||[];
+    setHtml('last7-wrap',table(['日期','收盘','涨跌'],last7.map(function(p){{
+      return [esc(p.date),fmt(p.close),
+        '<span class="'+cls(p.change)+'">'+arrow(p.change)+' '+signed(p.change)+'</span>'];}})));
+    setText('last7-note','近 '+last7.length+' 个交易日收盘价，今日为实时价');
+    setHtml('spark-wrap',spark(last7));
+    var m=d.month||{{}},pos=m.position_pct||0;
+    setText('month-pos-text','当前处于月内区间 '+pos+'% 位置（月内最低 '+fmt(m.low)+
+      ' · 月内最高 '+fmt(m.high)+'）');
+    var fill=document.getElementById('posbar-fill');if(fill)fill.style.width=pos+'%';
+    setText('pos-low',fmt(m.low));setText('pos-high',fmt(m.high));
+    setHtml('brands-wrap',table(['品牌','足金饰品','铂金饰品','金条'],
+      (d.brands||[]).map(function(b){{return [esc(b.name),fmt(b.gold,0),fmt(b.pt,0),fmt(b.bar,0)];}})));
+    setHtml('banks-wrap',table(['金条','参考价','较上海金溢价'],
+      (d.banks||[]).map(function(b){{return [esc(b.name),fmt(b.price),signed(b.premium)];}})));
+    setHtml('recycle-wrap',table(['品类','回收价'],
+      (d.recycle||[]).map(function(r){{return [esc(r.name),fmt(r.price)];}})));
+    setText('foot-source',d.source||'');
+    setText('foot-usdcny',fmt(d.usdcny,4));
+    setText('foot-fetched',d.fetched_at||'');
+  }}
+  function schedule(ms){{
+    if(timer)clearTimeout(timer);
+    var next=new Date(Date.now()+ms);
+    timer=setTimeout(refresh,ms);
+    return next;
+  }}
+  function refresh(){{
+    fetch('/gold/api/gold',{{cache:'no-store'}})
+      .then(function(r){{if(!r.ok)throw new Error(r.status);return r.json();}})
+      .then(function(d){{
+        apply(d);
+        var next=schedule(INTERVAL);
+        statusEl.textContent='每 10 分钟自动更新 · 已自动更新 '+hhmm(new Date())+
+          ' · 下次更新 '+hhmm(next);
+      }})
+      .catch(function(){{
+        var next=schedule(60000);
+        statusEl.textContent='自动更新失败 · 将于 '+hhmm(next)+' 重试';
+      }});
+  }}
+  var first=schedule(INTERVAL);
+  statusEl.textContent='每 10 分钟自动更新 · 下次更新 '+hhmm(first);
+  document.addEventListener('visibilitychange',function(){{
+    if(document.hidden){{
+      if(timer)clearTimeout(timer);
+      statusEl.textContent='每 10 分钟自动更新 · 页面在后台，回到前台立即更新';
+    }}else{{
+      refresh();
+    }}
+  }});
+}})();
+</script>
+</body></html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +972,14 @@ def gold_summary_payload(snap: dict, analysis: list[str]) -> dict:
         "banks": snap.get("banks"),
         "recycle": snap.get("recycle"),
         "cal_date": snap.get("cal_date"),
+        # Frontend 10-minute auto-refresh (King 2026-12-31): full quote
+        # objects so the page can update in place; push fields above stay.
+        "quotes": {"au9999": snap.get("au9999"), "xau": snap.get("xau"),
+                   "gc": snap.get("gc")},
+        "vs_yesterday": snap.get("vs_yesterday"),
+        "vs_week": snap.get("vs_week"),
+        "vs_month": snap.get("vs_month"),
+        "refresh_interval_seconds": 600,
     }
 
 class H(BaseHTTPRequestHandler):
