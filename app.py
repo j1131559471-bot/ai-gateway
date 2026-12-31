@@ -980,16 +980,313 @@ def gold_summary_payload(snap: dict, analysis: list[str]) -> dict:
         "refresh_interval_seconds": 600,
     }
 
+# ---------------------------------------------------------------------------
+# Public JSON API for mini-programs / web (King 2026-12-31).
+# /gold/api/gold above keeps its legacy flat shape for the Altare push and
+# the page auto-refresh; the newer endpoints below use a stable envelope:
+#   {"code": 0, "message": "ok", "data": {...}, "updated_at": "..."}
+# Prices are numbers (or null when unavailable, never fabricated).
+# Public read-only, CORS *, server-side quote cache is 60s (fetch_quotes).
+# ---------------------------------------------------------------------------
+def _num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v if v == v and abs(v) != float("inf") else None
+
+
+def _quote_payload(snap: dict, key: str, name: str, unit: str,
+                   cny_per_gram=None) -> dict:
+    q = snap.get(key) or {}
+    return {
+        "key": key,
+        "name": name,
+        "unit": unit,
+        "price": _num(q.get("price")),
+        "change": _num(q.get("change")),
+        "change_pct": _num(q.get("changePct")),
+        "open": _num(q.get("open")),
+        "high": _num(q.get("high")),
+        "low": _num(q.get("low")),
+        "prev_close": _num(q.get("prevClose")),
+        "price_cny_per_gram": _num(cny_per_gram),
+        "updated_at": q.get("updatedAt") or None,
+    }
+
+
+def _api_envelope(snap: dict, data: dict) -> dict:
+    return {
+        "code": 0,
+        "message": "ok",
+        "data": data,
+        "updated_at": snap.get("fetched_at") or datetime.now(TZ).isoformat(),
+    }
+
+
+def gold_price_payload(snap: dict) -> dict:
+    au_price = _num((snap.get("au9999") or {}).get("price"))
+    return _api_envelope(snap, {
+        "date": snap["date"],
+        "source": snap.get("source"),
+        "usdcny": _num(snap.get("usdcny")),
+        "quotes": {
+            "au9999": _quote_payload(snap, "au9999", "黄金9999（上海黄金交易所）",
+                                     "CNY/gram", au_price),
+            "xau": _quote_payload(snap, "xau", "伦敦金（现货黄金）",
+                                  "USD/troy_ounce", snap.get("xau_cny")),
+            "gc": _quote_payload(snap, "gc", "纽约期金（COMEX）",
+                                 "USD/troy_ounce", snap.get("gc_cny")),
+        },
+        "refresh_interval_seconds": 600,
+        "cache_seconds": 60,
+    })
+
+
+def gold_history_payload(snap: dict) -> dict:
+    month = snap.get("month") or {}
+    return _api_envelope(snap, {
+        "date": snap["date"],
+        "source": snap.get("source"),
+        "unit": "CNY/gram",
+        "current_price": _num((snap.get("au9999") or {}).get("price")),
+        "last7": [{
+            "date": p.get("date"),
+            "close": _num(p.get("close")),
+            "change": _num(p.get("change")),
+        } for p in (snap.get("last7") or [])],
+        "month": {
+            "open": _num(month.get("open")),
+            "high": _num(month.get("high")),
+            "low": _num(month.get("low")),
+            "position_pct": _num(month.get("position_pct")),
+            "change": _num(month.get("change")),
+        } if snap.get("month") else None,
+        "vs_yesterday": _num(snap.get("vs_yesterday")),
+        "vs_week": _num(snap.get("vs_week")),
+        "vs_month": _num(snap.get("vs_month")),
+    })
+
+
+def gold_brands_payload(snap: dict) -> dict:
+    return _api_envelope(snap, {
+        "date": snap["date"],
+        "source": snap.get("source"),
+        "unit": "CNY/gram",
+        "estimated": True,
+        "note": "品牌金价与银行金条为基于校准日挂牌价溢价关系随上海金联动测算的参考价，"
+                "以门店/银行公示为准",
+        "cal_date": snap.get("cal_date"),
+        "base_price": _num((snap.get("au9999") or {}).get("price")),
+        "brands": [{
+            "name": b.get("name"),
+            "gold_price": _num(b.get("gold")),
+            "platinum_price": _num(b.get("pt")),
+            "bar_price": _num(b.get("bar")),
+        } for b in (snap.get("brands") or [])],
+        "banks": [{
+            "name": b.get("name"),
+            "price": _num(b.get("price")),
+            "premium": _num(b.get("premium")),
+        } for b in (snap.get("banks") or [])],
+    })
+
+
+def gold_analysis_payload(snap: dict, analysis: list[str]) -> dict:
+    lines = [str(ln) for ln in (analysis or [])]
+    return _api_envelope(snap, {
+        "date": snap["date"],
+        "generated_date": snap["date"],
+        "lines": lines,
+        "text": "\n".join(lines),
+        "note": "AI 每日行情分析，每天生成一次；行情整理，不构成投资建议",
+    })
+
+
+def render_api_docs() -> str:
+    def code_block(text: str) -> str:
+        return f"<pre>{html.escape(text.strip())}</pre>"
+
+    def field_table(rows) -> str:
+        body = "".join(
+            f"<tr><td><code>{html.escape(a)}</code></td><td>{html.escape(b)}</td>"
+            f"<td>{html.escape(c)}</td></tr>" for a, b, c in rows)
+        return ("<div class='tw'><table><thead><tr><th>字段</th><th>类型</th>"
+                f"<th>说明</th></tr></thead><tbody>{body}</tbody></table></div>")
+
+    wx_example = """
+// 微信小程序示例（开发阶段先在开发者工具勾「不校验合法域名」）
+wx.request({
+  url: 'https://ai-gateway-lm607gfa-brave-otter-8.cloady.io/gold/api/price',
+  method: 'GET',
+  success(res) {
+    if (res.data.code === 0) {
+      const au = res.data.data.quotes.au9999;
+      console.log('黄金9999', au.price, au.unit, au.updated_at);
+    }
+  },
+  fail(err) { console.error('金价接口失败', err); }
+});
+"""
+    price_example = """
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "date": "2026-12-31",
+    "source": "金价通 goldauprice.com",
+    "usdcny": 6.663,
+    "quotes": {
+      "au9999": {"key": "au9999", "name": "黄金9999（上海黄金交易所）",
+        "unit": "CNY/gram", "price": 767.8, "change": 2.27,
+        "change_pct": 0.2965, "open": 760.1, "high": 770.0, "low": 753.6,
+        "prev_close": 765.53, "price_cny_per_gram": 767.8,
+        "updated_at": "2026-12-31 14:04:30"},
+      "xau": {"key": "xau", "unit": "USD/troy_ounce", "price": 3565.48,
+        "price_cny_per_gram": 763.8, "updated_at": "2026-12-31 14:04:00"},
+      "gc": {"key": "gc", "unit": "USD/troy_ounce", "price": 3578.451,
+        "price_cny_per_gram": 766.58, "updated_at": "2026-12-31 14:04:41"}
+    },
+    "refresh_interval_seconds": 600,
+    "cache_seconds": 60
+  },
+  "updated_at": "2026-12-31T14:04:43+08:00"
+}
+"""
+    envelope_rows = [
+        ("code", "number", "0 表示成功；非 0 为错误"),
+        ("message", "string", "状态说明，成功为 ok"),
+        ("data", "object", "业务数据，见各端点字段表"),
+        ("updated_at", "string", "服务端数据抓取时间（北京时间，ISO 8601）"),
+    ]
+    quote_rows = [
+        ("data.usdcny", "number|null", "美元兑人民币汇率"),
+        ("data.quotes.au9999", "object", "黄金9999，单位 CNY/gram（元/克）"),
+        ("data.quotes.xau", "object", "伦敦金，单位 USD/troy_ounce（美元/金衡盎司）"),
+        ("data.quotes.gc", "object", "纽约期金 COMEX，单位 USD/troy_ounce"),
+        ("quotes.*.price", "number|null", "最新价；取不到为 null，不编造"),
+        ("quotes.*.change / change_pct", "number|null", "涨跌额 / 涨跌幅（%）"),
+        ("quotes.*.open/high/low/prev_close", "number|null", "开盘 / 最高 / 最低 / 昨收"),
+        ("quotes.*.price_cny_per_gram", "number|null", "折合人民币元/克"),
+        ("quotes.*.updated_at", "string|null", "该品种行情更新时间（北京时间）"),
+    ]
+    history_rows = [
+        ("data.unit", "string", "固定 CNY/gram（元/克）"),
+        ("data.current_price", "number|null", "黄金9999 当前价"),
+        ("data.last7[].date/close/change", "string/number", "近 7 个交易日日期、收盘、较前一交易日涨跌（今日为实时价）"),
+        ("data.month.open/high/low", "number|null", "本月开盘 / 最高 / 最低；无数据时 month 为 null"),
+        ("data.month.position_pct", "number|null", "当前价在月内区间的位置百分比 0–100"),
+        ("data.month.change", "number|null", "当前价较本月开盘涨跌"),
+        ("data.vs_yesterday/vs_week/vs_month", "number|null", "当前价比昨天 / 上周 / 上月涨跌（元/克）"),
+    ]
+    brand_rows = [
+        ("data.estimated", "boolean", "固定 true：测算参考，不是门店实时挂牌"),
+        ("data.cal_date", "string|null", "测算校准日（品牌挂牌价溢价关系基准日）"),
+        ("data.base_price", "number|null", "测算基准：黄金9999 当前价（元/克）"),
+        ("data.brands[].name", "string", "品牌名"),
+        ("data.brands[].gold_price", "number|null", "足金饰品测算价（元/克）"),
+        ("data.brands[].platinum_price", "number|null", "铂金饰品测算价（元/克），无则 null"),
+        ("data.brands[].bar_price", "number|null", "品牌金条测算价（元/克）"),
+        ("data.banks[].name/price/premium", "string/number", "银行金条名 / 参考价 / 较上海金溢价（元/克）"),
+    ]
+    analysis_rows = [
+        ("data.date / generated_date", "string", "分析所属日期 / 生成日期（每天一次）"),
+        ("data.lines", "string[]", "分析逐行文本"),
+        ("data.text", "string", "lines 用换行拼接的全文"),
+        ("data.note", "string", "说明：行情整理，不构成投资建议"),
+    ]
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>每日黄金资讯 API 文档</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+background:#f7f3ea;color:#2b2118;line-height:1.7}}
+.wrap{{max-width:880px;margin:0 auto;padding:16px 14px 40px}}
+header{{background:linear-gradient(135deg,#8a6d1f,#b8912f);color:#fff;border-radius:16px;
+padding:22px 18px;text-align:center;margin-bottom:14px}}
+header h1{{margin:0;font-size:24px;letter-spacing:2px}}header p{{margin:6px 0 0;opacity:.9;font-size:13px}}
+.card{{background:#fffdf7;border:1px solid #eadfc4;border-radius:14px;padding:16px 18px;margin-bottom:14px}}
+.card h2{{margin:0 0 8px;font-size:17px;color:#8a6d1f}}
+.card h3{{margin:14px 0 6px;font-size:15px;color:#8a6d1f}}
+code{{background:#f7ecd2;border-radius:4px;padding:1px 5px;font-size:13px;word-break:break-all}}
+pre{{background:#2b2118;color:#f7ecd2;border-radius:10px;padding:12px 14px;overflow-x:auto;
+font-size:12.5px;line-height:1.6}}
+.tw{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;font-size:13.5px}}
+th{{background:#f7ecd2;color:#8a6d1f;text-align:left;padding:7px 9px}}
+td{{padding:7px 9px;border-bottom:1px solid #f0e6cc;vertical-align:top}}
+.warn{{background:#fdf3e3;border:1px solid #e8cf9a;border-radius:10px;padding:10px 14px}}
+a{{color:#8a6d1f}}
+</style></head><body><div class="wrap">
+<header><h1>每日黄金资讯 API</h1>
+<p>公开只读 JSON 接口 · 无需令牌 · 支持 CORS（Access-Control-Allow-Origin: *）</p></header>
+
+<section class="card"><h2>端点清单</h2>
+<div class="tw"><table><thead><tr><th>端点</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>GET /gold/api/gold</code></td><td>全量数据（旧格式保持兼容：推送摘要 + 完整报价 + 品牌/银行/回收 + 分析 + 近7日/月内区间）</td></tr>
+<tr><td><code>GET /gold/api/price</code></td><td>实时价格：黄金9999 / 伦敦金 / 纽约期金 / 汇率</td></tr>
+<tr><td><code>GET /gold/api/history</code></td><td>近 7 日走势 + 月内区间 + 比昨天/上周/上月</td></tr>
+<tr><td><code>GET /gold/api/brands</code></td><td>品牌金价 + 银行金条（测算参考，含校准日）</td></tr>
+<tr><td><code>GET /gold/api/analysis</code></td><td>AI 每日行情分析（每天生成一次）</td></tr>
+<tr><td><code>GET /gold/api/docs</code></td><td>本接口文档页</td></tr>
+</tbody></table></div>
+<p>基础地址：<code>https://ai-gateway-lm607gfa-brave-otter-8.cloady.io</code>。
+无请求参数。价格服务端缓存 60 秒，建议客户端每 10 分钟拉一次即可（与黄金页一致）。
+所有价格字段为数字类型，取不到时为 <code>null</code>，不会编造；时间均为北京时间。</p>
+<h3>统一响应格式（新端点）</h3>{field_table(envelope_rows)}
+<p><code>/gold/api/gold</code> 为兼容已有推送保持旧的扁平格式（字段含
+<code>date/fetched_at/source/au9999_price/xau_price/gc_price/usdcny/month/last7/analysis/brands/banks/recycle/cal_date/quotes/vs_yesterday/vs_week/vs_month/refresh_interval_seconds</code>），
+新接入建议用下面的分端点。</p></section>
+
+<section class="card"><h2>GET /gold/api/price 实时价格</h2>
+{field_table(quote_rows)}<h3>示例响应</h3>{code_block(price_example)}</section>
+
+<section class="card"><h2>GET /gold/api/history 近7日与月内区间</h2>
+{field_table(history_rows)}</section>
+
+<section class="card"><h2>GET /gold/api/brands 品牌与银行金条</h2>
+{field_table(brand_rows)}</section>
+
+<section class="card"><h2>GET /gold/api/analysis AI 每日分析</h2>
+{field_table(analysis_rows)}</section>
+
+<section class="card"><h2>微信小程序接入</h2>
+{code_block(wx_example)}
+<div class="warn"><b>备案提醒：</b>微信小程序正式版的 request 合法域名必须是
+<b>ICP 备案域名</b>，且要在小程序后台配置。当前接口域名是 cloady.io 的子域名，
+大概率过不了备案校验，正式版会请求失败。开发阶段可以在微信开发者工具里勾选
+「不校验合法域名、web-view（业务域名）、TLS 版本以及 HTTPS 证书」先调试；
+正式上线需要准备自有备案域名，做转发代理或绑定到本服务后再填入合法域名。</div>
+<p>数据来源：金价通 goldauprice.com 实时接口，备用 Yahoo Finance / 新浪财经；
+品牌/银行金条为测算参考。本接口为行情整理，不构成投资建议。</p></section>
+</div></body></html>"""
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
-    def send_json(self, code, obj):
+    def send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Max-Age", "86400")
+    def send_json(self, code, obj, cors=False):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if cors:
+            self.send_cors_headers()
+            self.send_header("Cache-Control", "public, max-age=60")
         self.end_headers()
         self.wfile.write(body)
+    def do_OPTIONS(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/gold/api/"):
+            self.send_response(204)
+            self.send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        return self.send_json(404, {"error": {"message": "not found"}})
     def send_html(self, page):
         body = page.encode()
         self.send_response(200)
@@ -1023,9 +1320,30 @@ class H(BaseHTTPRequestHandler):
         if path in ("/gold/api/gold", "/api/gold"):
             try:
                 snap = build_snapshot()
-                return self.send_json(200, gold_summary_payload(snap, ai_analysis(snap)))
+                return self.send_json(200, gold_summary_payload(snap, ai_analysis(snap)),
+                                      cors=True)
             except Exception as e:
-                return self.send_json(500, {"ok": False, "error": type(e).__name__})
+                return self.send_json(500, {"ok": False, "error": type(e).__name__},
+                                      cors=True)
+        if path == "/gold/api/docs":
+            return self.send_html(render_api_docs())
+        if path in ("/gold/api/price", "/gold/api/history",
+                    "/gold/api/brands", "/gold/api/analysis"):
+            try:
+                snap = build_snapshot()
+                if path == "/gold/api/price":
+                    payload = gold_price_payload(snap)
+                elif path == "/gold/api/history":
+                    payload = gold_history_payload(snap)
+                elif path == "/gold/api/brands":
+                    payload = gold_brands_payload(snap)
+                else:
+                    payload = gold_analysis_payload(snap, ai_analysis(snap))
+                return self.send_json(200, payload, cors=True)
+            except Exception as e:
+                return self.send_json(500, {
+                    "code": 500, "message": type(e).__name__, "data": None,
+                    "updated_at": datetime.now(TZ).isoformat()}, cors=True)
         if self.path in ("/", "/health"):
             return self.send_json(200, {"ok": True, "service": "ai-gateway"})
         if self.path.rstrip("/") in ("/v1/models", "/models"):
