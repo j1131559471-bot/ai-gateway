@@ -257,6 +257,66 @@ def fetch_calibration() -> dict:
 # ---------------------------------------------------------------------------
 # Derived data
 # ---------------------------------------------------------------------------
+def _quote_price_date(q) -> str | None:
+    """Best-effort YYYY-MM-DD from a quote's updatedAt; None if unparsable."""
+    raw = (q or {}).get("updatedAt")
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = raw / 1000 if raw > 1e12 else raw
+        try:
+            return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", str(raw))
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)),
+                        int(m.group(3))).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _market_state(quotes: dict, today: str) -> tuple[bool, str | None]:
+    """Closed when the Au99.99 quote date is not today (holiday/weekend/
+    pre-open): the price shown is the previous trading day's. Unparsable
+    quote time never marks the market closed."""
+    price_date = (_quote_price_date(quotes.get("au9999"))
+                  or _quote_price_date(quotes.get("autd")))
+    return (bool(price_date) and price_date != today), price_date
+
+
+def _snap_market(snap: dict) -> tuple[bool, str | None]:
+    if "market_closed" in snap:
+        return bool(snap.get("market_closed")), snap.get("price_date")
+    return _market_state(
+        {"au9999": snap.get("au9999"), "autd": snap.get("autd")},
+        snap.get("date") or datetime.now(TZ).strftime("%Y-%m-%d"))
+
+
+def _price_date_label(price_date: str | None) -> str:
+    if price_date and len(price_date) == 10:
+        return f"{int(price_date[5:7])}月{int(price_date[8:10])}日"
+    return "上一交易日"
+
+
+def _au_title_sub(snap: dict) -> tuple[str, str]:
+    closed, price_date = _snap_market(snap)
+    if closed:
+        return ("黄金9999 上一交易日价格",
+                f"上海黄金交易所休市 · 上一交易日（{_price_date_label(price_date)}）价格 · 元/克")
+    return "黄金9999 今日价格", "上海黄金交易所 · 元/克"
+
+
+def _last7_note(snap: dict, count: int) -> str:
+    closed, price_date = _snap_market(snap)
+    if closed:
+        return (f"近 {count} 个交易日收盘价，最新为上一交易日"
+                f"（{_price_date_label(price_date)}）收盘，今日休市")
+    return f"近 {count} 个交易日收盘价，今日为实时价"
+
+
 def build_snapshot() -> dict:
     data = fetch_quotes() or {"quotes": {}, "usdcny": None, "source": "暂无数据源"}
     quotes = data.get("quotes", {})
@@ -297,7 +357,12 @@ def build_snapshot() -> dict:
     # History: domestic daily kline; replace/append today with live price.
     points = list(fetch_kline() or [])
     today = datetime.now(TZ).strftime("%Y-%m-%d")
-    if au:
+    market_closed, price_date = _market_state(quotes, today)
+    if market_closed:
+        # Source fabricates a bar for the closed day; drop it so the
+        # trend ends at the previous trading day.
+        points = [pt for pt in points if pt.get("date") != today]
+    elif au:
         if points and points[-1]["date"] == today:
             last = points[-1]
             points[-1] = {**last, "close": au,
@@ -339,6 +404,7 @@ def build_snapshot() -> dict:
         "brands": brands, "banks": banks, "recycle": recycle,
         "cal_date": cal.get("date"),
         "last7": last7, "month": month,
+        "market_closed": market_closed, "price_date": price_date,
         "vs_yesterday": vs(1), "vs_week": vs(5), "vs_month": vs(22),
     }
 
@@ -372,21 +438,32 @@ def ai_analysis(snap: dict) -> list[str]:
     # upstream must not be retried on every page view.
     global _ai_fail_until
     today = snap["date"]
+    closed, price_date = _snap_market(snap)
     cache_file = DATA_DIR / "ai_analysis.json"
+
+    def _cache_fresh(c):
+        # Market-state in the key: a same-day cache written before the
+        # closed/open state was known (or changed) must not be served.
+        return (c.get("date") == today and c.get("lines")
+                and c.get("market_closed") == closed
+                and c.get("price_date") == price_date)
+
     cached = _load_json(cache_file)
-    if cached.get("date") == today and cached.get("lines"):
+    if _cache_fresh(cached):
         return cached["lines"]
     if time.time() < _ai_fail_until:
         return _fallback_analysis(snap)
     with _ai_lock:
         cached = _load_json(cache_file)
-        if cached.get("date") == today and cached.get("lines"):
+        if _cache_fresh(cached):
             return cached["lines"]
         if time.time() < _ai_fail_until:
             return _fallback_analysis(snap)
         lines, from_ai = _ai_analysis_fresh(snap)
         if lines and from_ai:
-            _save_json(cache_file, {"date": today, "lines": lines})
+            _save_json(cache_file, {"date": today, "lines": lines,
+                                    "market_closed": closed,
+                                    "price_date": price_date})
         elif os.environ.get("AMD_KEY", "").strip():
             _ai_fail_until = time.time() + 1800
         return lines
@@ -395,9 +472,15 @@ def ai_analysis(snap: dict) -> list[str]:
 def _fallback_analysis(snap: dict) -> list[str]:
     au = snap.get("au9999") or {}
     lines = []
+    closed, price_date = _snap_market(snap)
     if au.get("price"):
-        lines.append(f"上海金 Au99.99 现报 {au['price']:.2f} 元/克，"
-                     f"较昨收 {au.get('change', 0):+.2f} 元（{au.get('changePct', 0):+.2f}%）。")
+        if closed:
+            lines.append(f"上海黄金交易所今日休市，Au99.99 上一交易日"
+                         f"（{_price_date_label(price_date)}）收报 {au['price']:.2f} 元/克，"
+                         f"较前收 {au.get('change', 0):+.2f} 元（{au.get('changePct', 0):+.2f}%）。")
+        else:
+            lines.append(f"上海金 Au99.99 现报 {au['price']:.2f} 元/克，"
+                         f"较昨收 {au.get('change', 0):+.2f} 元（{au.get('changePct', 0):+.2f}%）。")
     if snap.get("xau"):
         lines.append(f"伦敦金 {snap['xau']['price']:,.2f} 美元/盎司"
                      + (f"，折合人民币 {snap['xau_cny']:.2f} 元/克。" if snap.get("xau_cny") else "。"))
@@ -412,8 +495,11 @@ def _ai_analysis_fresh(snap: dict) -> tuple[list[str], bool]:
     key = os.environ.get("AMD_KEY", "").strip()
     if not key:
         return _fallback_analysis(snap), False
+    closed, price_date = _snap_market(snap)
     facts = {
         "日期": snap["date"],
+        "上海黄金交易所状态": ("休市，以下上海金为上一交易日价格" if closed else "正常交易"),
+        "上海金报价日期": price_date,
         "上海金Au9999(元/克)": snap.get("au9999"),
         "伦敦金(美元/盎司)": snap.get("xau"), "伦敦金折合人民币(元/克)": snap.get("xau_cny"),
         "纽约期金(美元/盎司)": snap.get("gc"), "纽约期金折合人民币(元/克)": snap.get("gc_cny"),
@@ -428,12 +514,16 @@ def _ai_analysis_fresh(snap: dict) -> tuple[list[str], bool]:
             {"role": "system", "content":
              "你是「每日黄金资讯」的行情分析编辑，输出简体中文纯文本。只能使用用户消息中给出的数据，"
              "所有数字与输入完全一致，禁止换算、推算、自行计算涨跌幅；数据缺失直接跳过，不猜测。"
-             "共5行：前4行依次为今日综述、走势解读（结合近7日与月内区间位置）、品牌测算价提示、"
+             "共5行：前4行依次为行情综述、走势解读（结合近7日与月内区间位置）、品牌测算价提示、"
              "风险提示；第5行固定写「以上为行情整理，不构成投资建议。」"
              "不预测涨跌、不给投资建议、不用情绪化词汇、不得解释涨跌原因、"
-             "不得使用「受……影响/由于/推动」等因果表述；纯文本，不加标题、序号、markdown、表情。"},
+             "不得使用「受……影响/由于/推动」等因果表述；纯文本，不加标题、序号、markdown、表情。"
+             "若输入标注上海黄金交易所休市，必须写明「休市，上一交易日收报…」，"
+             "上海金价格不得写「今日收报/今日价格」；伦敦金与纽约期金可按其自身行情表述。"},
             {"role": "user", "content":
-             "今日黄金数据如下，请按系统规则写每日行情分析：\n"
+             ("黄金数据如下（上海黄金交易所今日休市，上海金为上一交易日价格），"
+              "请按系统规则写每日行情分析：\n" if closed else
+              "今日黄金数据如下，请按系统规则写每日行情分析：\n") +
              + json.dumps(facts, ensure_ascii=False)},
         ],
         "temperature": 0.3,
@@ -453,6 +543,9 @@ def _ai_analysis_fresh(snap: dict) -> tuple[list[str], bool]:
     lines = [re.sub(r"^\s*(?:[-*•]|\d+[.、)])\s*", "", ln).strip()
              for ln in (text or "").splitlines()]
     lines = [ln[:160] for ln in lines if ln][:6]
+    if closed:
+        # Guard: never let a closed-day analysis claim a today price.
+        lines = [re.sub(r"今日(?!休市)", "上一交易日", ln) for ln in lines]
     return (lines, True) if lines else (_fallback_analysis(snap), False)
 
 
@@ -539,6 +632,11 @@ def table(headers: list[str], rows: list[list[str]]) -> str:
 
 def render_page(snap: dict, analysis: list[str]) -> str:
     now = datetime.now(TZ)
+    closed, price_date = _snap_market(snap)
+    au_title, au_sub = _au_title_sub(snap)
+    core_title = "上一交易日核心数据 · 黄金（元/克）" if closed else "今日核心数据 · 黄金（元/克）"
+    analysis_sub = ("由 DeepSeek 依据上一交易日行情数据整理（今日休市）" if closed
+                    else "由 DeepSeek 依据今日行情数据整理")
     au = snap.get("au9999") or {}
     month = snap.get("month") or {}
     pos = month.get("position_pct", 0)
@@ -605,17 +703,17 @@ a{{color:#8a6d1f}}
 <p id="auto-status" style="font-size:12px;opacity:.85">每 10 分钟自动更新</p></header>
 
 <div class="grid grid-1" id="quote-grid-au">
-{quote_card("黄金9999 今日价格", "上海黄金交易所 · 元/克", snap.get("au9999"), "Au 99.99")}
+{quote_card(au_title, au_sub, snap.get("au9999"), "Au 99.99")}
 </div>
 
-<section class="card"><h2>今日核心数据 · 黄金（元/克）</h2>
+<section class="card"><h2 id="core-title">{core_title}</h2>
 <div id="core-wrap">{table(["项目", "数值", "项目", "数值"], core_rows)}</div>
 <p class="sub" id="gc-core-line">美黄金 COMEX（美元/盎司）：开盘 {fmt(gc.get('open'))} · 最高 {fmt(gc.get('high'))} · 最低 {fmt(gc.get('low'))}</p>
 </section>
 
 <section class="card"><h2>近 7 日黄金走势（元/克）</h2>
 <div id="last7-wrap">{table(["日期", "收盘", "涨跌"], last7_rows)}</div>
-<p class="muted small" id="last7-note">近 {len(snap['last7'])} 个交易日收盘价，今日为实时价</p></section>
+<p class="muted small" id="last7-note">{_last7_note(snap, len(snap['last7']))}</p></section>
 
 <section class="card"><h2>品牌金价（测算参考 · 元/克）</h2>
 <div id="brands-wrap">{table(["品牌", "足金饰品", "铂金饰品", "金条"], brand_rows)}</div>
@@ -627,7 +725,7 @@ a{{color:#8a6d1f}}
 </div>
 
 <section class="card analysis"><h2>AI 每日行情分析</h2>
-<p class="sub">由 DeepSeek 依据今日行情数据整理</p>
+<p class="sub">{analysis_sub}</p>
 {analysis_html}
 <p class="sub" id="month-pos-text" style="margin-top:12px">当前处于月内区间 {pos}% 位置
 （月内最低 {fmt(month.get('low'))} · 月内最高 {fmt(month.get('high'))}）</p>
@@ -695,8 +793,12 @@ a{{color:#8a6d1f}}
   function setText(id,text){{var el=document.getElementById(id);if(el)el.textContent=text;}}
   function apply(d){{
     var q=d.quotes||{{}},au=q.au9999||{{}},gc=q.gc||{{}};
-    setHtml('quote-grid-au',
-      card('黄金9999 今日价格','上海黄金交易所 · 元/克',q.au9999,'Au 99.99'));
+    var closed=!!d.market_closed,pd=d.price_date||'';
+    var pdLabel=pd.length===10?(parseInt(pd.slice(5,7),10)+'月'+parseInt(pd.slice(8,10),10)+'日'):'上一交易日';
+    setHtml('quote-grid-au',closed
+      ? card('黄金9999 上一交易日价格','上海黄金交易所休市 · 上一交易日（'+pdLabel+'）价格 · 元/克',q.au9999,'Au 99.99')
+      : card('黄金9999 今日价格','上海黄金交易所 · 元/克',q.au9999,'Au 99.99'));
+    setText('core-title',closed?'上一交易日核心数据 · 黄金（元/克）':'今日核心数据 · 黄金（元/克）');
     setHtml('quote-grid-intl',
       card('伦敦金（现货黄金）','伦敦金银市场 · 美元/盎司',q.xau,'XAU',d.xau_cny)+
       card('纽约期金（COMEX）','纽约商品交易所 · 美元/盎司',q.gc,'GC',d.gc_cny));
@@ -712,7 +814,9 @@ a{{color:#8a6d1f}}
     setHtml('last7-wrap',table(['日期','收盘','涨跌'],last7.map(function(p){{
       return [esc(p.date),fmt(p.close),
         '<span class="'+cls(p.change)+'">'+arrow(p.change)+' '+signed(p.change)+'</span>'];}})));
-    setText('last7-note','近 '+last7.length+' 个交易日收盘价，今日为实时价');
+    setText('last7-note',closed
+      ? '近 '+last7.length+' 个交易日收盘价，最新为上一交易日（'+pdLabel+'）收盘，今日休市'
+      : '近 '+last7.length+' 个交易日收盘价，今日为实时价');
     setHtml('spark-wrap',spark(last7));
     var m=d.month||{{}},pos=m.position_pct||0;
     setText('month-pos-text','当前处于月内区间 '+pos+'% 位置（月内最低 '+fmt(m.low)+
@@ -878,7 +982,10 @@ def render_card_png(snap: dict) -> bytes:
         if not cny:
             text(x, oy + 92, f"更新时间：{q.get('updatedAt') or ''}", 22, MUTED)
 
-    quote_card("黄金9999 今日价格", "上海黄金交易所 · 元/克",
+    _closed, _pd = _snap_market(snap)
+    quote_card("黄金9999 上一交易日价格" if _closed else "黄金9999 今日价格",
+               (f"上金所休市 · 上一交易日（{_price_date_label(_pd)}）· 元/克"
+                if _closed else "上海黄金交易所 · 元/克"),
                snap.get("au9999"), "Au 99.99")
     quote_card("伦敦金（现货黄金）", "伦敦金银市场 · 美元/盎司",
                snap.get("xau"), "XAU", snap.get("xau_cny"))
@@ -888,7 +995,8 @@ def render_card_png(snap: dict) -> bytes:
     gc = snap.get("gc") or {}
     top = card(375)
     x = M + 28
-    text(x, top + 24, "今日核心数据 · 黄金（元/克）", 32, GOLD_D, True)
+    text(x, top + 24, "上一交易日核心数据 · 黄金（元/克）" if _closed
+         else "今日核心数据 · 黄金（元/克）", 32, GOLD_D, True)
     rows = [
         ("开盘", fmt(au.get("open")), INK, "最高", fmt(au.get("high")), UP),
         ("最低", fmt(au.get("low")), DOWN, "比昨天",
@@ -932,7 +1040,7 @@ def render_card_png(snap: dict) -> bytes:
              26, color_of(p["change"]), False, "ra")
         ty += 42
         d.line([x, ty, M + CW - 28, ty], fill="#f0e6cc", width=2)
-    text(x, ty + 14, f"近 {len(last7)} 个交易日收盘价，今日为实时价", 22, MUTED)
+    text(x, ty + 14, _last7_note(snap, len(last7)), 22, MUTED)
 
     text(W // 2, y + 2,
          f"数据来源 {snap.get('source') or ''} · 数据时间 {snap.get('fetched_at') or ''}",
@@ -958,6 +1066,8 @@ def gold_summary_payload(snap: dict, analysis: list[str]) -> dict:
         "au9999_change": au.get("change"),
         "au9999_change_pct": au.get("changePct"),
         "au9999_updated_at": au.get("updatedAt"),
+        "market_closed": _snap_market(snap)[0],
+        "price_date": _snap_market(snap)[1],
         "xau_price": (snap.get("xau") or {}).get("price"),
         "xau_cny": snap.get("xau_cny"),
         "gc_price": (snap.get("gc") or {}).get("price"),
@@ -1026,6 +1136,8 @@ def gold_price_payload(snap: dict) -> dict:
     au_price = _num((snap.get("au9999") or {}).get("price"))
     return _api_envelope(snap, {
         "date": snap["date"],
+        "market_closed": _snap_market(snap)[0],
+        "price_date": _snap_market(snap)[1],
         "source": snap.get("source"),
         "usdcny": _num(snap.get("usdcny")),
         "quotes": {
@@ -1045,6 +1157,8 @@ def gold_history_payload(snap: dict) -> dict:
     month = snap.get("month") or {}
     return _api_envelope(snap, {
         "date": snap["date"],
+        "market_closed": _snap_market(snap)[0],
+        "price_date": _snap_market(snap)[1],
         "source": snap.get("source"),
         "unit": "CNY/gram",
         "current_price": _num((snap.get("au9999") or {}).get("price")),
@@ -1069,6 +1183,8 @@ def gold_history_payload(snap: dict) -> dict:
 def gold_brands_payload(snap: dict) -> dict:
     return _api_envelope(snap, {
         "date": snap["date"],
+        "market_closed": _snap_market(snap)[0],
+        "price_date": _snap_market(snap)[1],
         "source": snap.get("source"),
         "unit": "CNY/gram",
         "estimated": True,
@@ -1094,6 +1210,8 @@ def gold_analysis_payload(snap: dict, analysis: list[str]) -> dict:
     lines = [str(ln) for ln in (analysis or [])]
     return _api_envelope(snap, {
         "date": snap["date"],
+        "market_closed": _snap_market(snap)[0],
+        "price_date": _snap_market(snap)[1],
         "generated_date": snap["date"],
         "lines": lines,
         "text": "\n".join(lines),
@@ -1160,6 +1278,8 @@ wx.cloud.callFunction({
   "message": "ok",
   "data": {
     "date": "2026-12-31",
+    "market_closed": false,
+    "price_date": "2026-12-31",
     "source": "金价通 goldauprice.com",
     "usdcny": 6.663,
     "quotes": {
@@ -1195,11 +1315,14 @@ wx.cloud.callFunction({
         ("quotes.*.open/high/low/prev_close", "number|null", "开盘 / 最高 / 最低 / 昨收"),
         ("quotes.*.price_cny_per_gram", "number|null", "折合人民币元/克"),
         ("quotes.*.updated_at", "string|null", "该品种行情更新时间（北京时间）"),
+        ("data.market_closed", "boolean", "上海黄金交易所是否休市（黄金9999 报价日期不是今天时为 true，此时价格为上一交易日价格）"),
+        ("data.price_date", "string|null", "黄金9999 报价日期 YYYY-MM-DD；解析不到为 null"),
     ]
     history_rows = [
         ("data.unit", "string", "固定 CNY/gram（元/克）"),
         ("data.current_price", "number|null", "黄金9999 当前价"),
-        ("data.last7[].date/close/change", "string/number", "近 7 个交易日日期、收盘、较前一交易日涨跌（今日为实时价）"),
+        ("data.last7[].date/close/change", "string/number", "近 7 个交易日日期、收盘、较前一交易日涨跌（交易日今日为实时价；休市时最新一条为上一交易日收盘，不含休市日伪记录）"),
+        ("data.market_closed / data.price_date", "boolean/string|null", "是否休市 / 黄金9999 报价日期；休市时 current_price 为上一交易日价格"),
         ("data.month.open/high/low", "number|null", "本月开盘 / 最高 / 最低；无数据时 month 为 null"),
         ("data.month.position_pct", "number|null", "当前价在月内区间的位置百分比 0–100"),
         ("data.month.change", "number|null", "当前价较本月开盘涨跌"),
@@ -1261,7 +1384,8 @@ a{{color:#8a6d1f}}
 所有价格字段为数字类型，取不到时为 <code>null</code>，不会编造；时间均为北京时间。</p>
 <h3>统一响应格式（新端点）</h3>{field_table(envelope_rows)}
 <p><code>/gold/api/gold</code> 为兼容已有推送保持旧的扁平格式（字段含
-<code>date/fetched_at/source/au9999_price/xau_price/gc_price/usdcny/month/last7/analysis/brands/banks/recycle/cal_date/quotes/vs_yesterday/vs_week/vs_month/refresh_interval_seconds</code>），
+<code>date/fetched_at/source/au9999_price/au9999_updated_at/market_closed/price_date/xau_price/gc_price/usdcny/month/last7/analysis/brands/banks/recycle/cal_date/quotes/vs_yesterday/vs_week/vs_month/refresh_interval_seconds</code>，
+其中 <code>market_closed=true</code> 表示上海黄金交易所休市、<code>au9999_price</code> 为 <code>price_date</code>（上一交易日）价格），
 新接入建议用下面的分端点。</p></section>
 
 <section class="card"><h2>GET /gold/api/price 实时价格</h2>
