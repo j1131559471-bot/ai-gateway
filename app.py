@@ -523,7 +523,7 @@ def _ai_analysis_fresh(snap: dict) -> tuple[list[str], bool]:
             {"role": "user", "content":
              ("黄金数据如下（上海黄金交易所今日休市，上海金为上一交易日价格），"
               "请按系统规则写每日行情分析：\n" if closed else
-              "今日黄金数据如下，请按系统规则写每日行情分析：\n") +
+              "今日黄金数据如下，请按系统规则写每日行情分析：\n")
              + json.dumps(facts, ensure_ascii=False)},
         ],
         "temperature": 0.3,
